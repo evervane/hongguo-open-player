@@ -155,6 +155,22 @@ app.get('/api/danmaku/:seriesId/:vid', async (req, res) => {
 });
 
 // 视频评论（只读，与弹幕同端点不同通道）。cursor 原样回传翻页。
+// 发弹幕：仅由用户 UI 主动触发，需要账号登录态（sessionid Cookie）。
+app.post('/api/danmaku/send', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await require('./native/danmaku-send').sendDanmaku({
+      seriesId: body.seriesId,
+      vid: body.vid,
+      text: body.text,
+      offsetMs: body.offset_ms,
+      cookie: commentSessionCookie(),
+    });
+    if (result.success) require('./native/danmaku').resetDanmakuCache();
+    res.set('Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) { sendApiError(res, err); }
+});
 app.get('/api/video-comments/:seriesId/:vid', async (req, res) => {
   const { seriesId, vid } = req.params;
   if (!/^\d{6,30}$/.test(seriesId) || !/^\d{6,30}$/.test(vid)) return res.status(400).json({ error: '剧集编号无效' });
@@ -229,6 +245,26 @@ app.post('/api/account/login/poll', async (req, res) => {
   } catch (err) { sendApiError(res, err); }
 });
 
+// 手机号 + 短信验证码登录（与扫码登录并存，成功后同样接管账号会话）
+app.post('/api/account/login/sms/send', async (req, res) => {
+  try {
+    const result = await require('./native/account-sms').sendCode(req.body?.mobile);
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(err.code === 'RATE_LIMIT' ? 429 : 400).json({ error: err.message, code: err.code, retry_after: err.retryAfter });
+  }
+});
+
+app.post('/api/account/login/sms/verify', async (req, res) => {
+  try {
+    const status = await require('./native/account-sms').verify(req.body?.code);
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, ...status });
+  } catch (err) {
+    res.status(err.code === 'RATE_LIMIT' ? 429 : 400).json({ error: err.message, code: err.code, retry_after: err.retryAfter });
+  }
+});
 app.post('/api/account/logout', (_req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json(accountService().logout());
@@ -425,8 +461,13 @@ app.post('/api/prefetch/:vid', (req, res) => {
     }
   }
   const allowHevc = req.query?.hevc !== '0';
-  if (allowHevc) streamService.prefetch(vid, 'auto', true, 45000, nextVids);
-  else streamService.prefetch(vid, 'auto', true, 45000, nextVids, false);
+  // mode=whole（默认）：整集后台下载+解密进内存缓存，切集时直接命中，不出现中途停顿。
+  // mode=meta：只预热分片计划元数据（旧行为，仅在做全局预扫描时使用）。
+  // priority=1：当前集优先档（立即执行，不等空闲）。
+  const metadataOnly = req.query?.mode === 'meta';
+  const priority = req.query?.priority === '1';
+  if (allowHevc) streamService.prefetch(vid, 'auto', metadataOnly, metadataOnly ? 45000 : 0, nextVids, true, priority);
+  else streamService.prefetch(vid, 'auto', metadataOnly, metadataOnly ? 45000 : 0, nextVids, false, priority);
   res.sendStatus(202);
 });
 

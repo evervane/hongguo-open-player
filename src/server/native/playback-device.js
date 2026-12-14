@@ -15,12 +15,16 @@ const REGISTER_URL = 'https://log5-applog-lf.fqnovel.com/service/2/device_regist
 const KDF_SALT = Buffer.from('4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58', 'hex');
 const PLAYBACK_UA = 'com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)';
 
+// 基准保底设备：仅在匿名注册暂不可用时兜底，确保播放器能启动。
+// 出于隐私与安全考虑，这里不写死任何真实设备身份，而是每次进程启动时随机生成一组，
+// 避免在公开仓库中固化一套可被复用的设备指纹。如需固定身份，请自行填写
+// device_id / iid / cdid（可从首次运行生成的 data/device.json 中读取）。
 const DEFAULT_VERIFIED_DEVICE = Object.freeze({
-    device_id: '1624456208323876',
-    iid: '1624456208327972',
-    cdid: '91d56f7e-c027-4ce9-9a3c-229d59a13c3b',
-    cookie: 'install_id=1624456208327972; store-region=cn-bj; store-region-src=did',
-    created_at: 1794307248831,
+    device_id: String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex'))),
+    iid: String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex'))),
+    cdid: crypto.randomUUID(),
+    cookie: '',
+    created_at: Date.now(),
 });
 
 function sanitizeCookie(cookieStr, fallbackIid) {

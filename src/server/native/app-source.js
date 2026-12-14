@@ -394,6 +394,42 @@ function signedAccountRequest(apiPath, values = {}, identity, { payload = null, 
     return { url, headers, body };
 }
 
+// 短信登录（passport）签名：v3 形态；query/body 由调用方决定（官方 App 发码走 query，验码走表单体）。
+// 设备表里刻意不含 device_id/iid（passport 靠 Cookie 识别设备，带上会被判异常设备）。
+function signPassportRequest(base, values, body, device) {
+    const khronos = Math.floor(Date.now() / 1000);
+    const ticketBase = Date.now();
+    let requestTicket = ticketBase, query = '', url = '';
+    for (let n = 0; n < 128; n += 1) {
+        requestTicket = ticketBase + n;
+        query = pythonUrlEncode({ ...values, ts: String(khronos), _rticket: String(requestTicket) });
+        url = `${base}?${query}`;
+        if (branchOf(url, body, khronos) === 0) break;
+        if (n === 127) throw new Error('无法生成 passport 请求签名');
+    }
+    const headers = {
+        'User-Agent': 'com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
+        Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'x-ss-req-ticket': String(requestTicket),
+        'x-tt-request-tag': 't=0;n=0',
+        'passport-sdk-version': '50561',
+        'sdk-version': '2',
+        'x-xs-from-web': '0',
+        'x-khronos': String(khronos),
+        'x-ladon': be32(khronos).toString('base64'),
+        'x-argus': le32(khronos).toString('base64'),
+        'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)),
+        'x-helios': helios(khronos),
+        'x-medusa': buildMedusa(url, body, khronos, device),
+        'x-tt-dt': '',
+    };
+    if (body) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        headers['x-ss-stub'] = md5(body);
+    }
+    return { url, headers };
+}
+
 function parseFallback(value) {
     if (typeof value === 'string') { const parsed = jsonBody(value); return parsed?.fallback_api || value; }
     if (Array.isArray(value)) return str(value[0]);
@@ -937,6 +973,30 @@ async function resolveUpstreamEntry(vid, batch, refresh, callerSignal) {
 }
 
 async function fetchAppPlayUrl(vid, options = {}) {
+    // App 取址通道偶发因上游协议升级/风控返回空响应或冷却；失败时降级到 openhongguo
+    // 通道（内置匿名设备注册与协议签名的 SDK，返回与 App 通道一致的 playInfo 契约）。
+    // 正常成功路径完全不受影响；仅当原生取址抛错（且非用户取消）时才降级。
+    try {
+        return await fetchAppPlayUrlNative(vid, options);
+    } catch (error) {
+        if (options.signal?.aborted) throw error;
+        logger.warn('AppSource', `App 取址失败，降级 openhongguo 通道: vid=${vid}, code=${error?.code || 'UNKNOWN'}, msg=${error?.message || ''}`);
+        try {
+            const { fetchOpenhongguoPlayUrl } = require('./openhongguo-source');
+            return await fetchOpenhongguoPlayUrl(vid, {
+                quality: options.quality,
+                allowLowerQuality: options.allowLowerQuality === true,
+                allowHevc: options.allowHevc !== false,
+                signal: options.signal,
+            });
+        } catch (fallbackError) {
+            logger.error('AppSource', `openhongguo 降级失败: vid=${vid}, code=${fallbackError?.code || 'UNKNOWN'}, msg=${fallbackError?.message || ''}`);
+            throw error;
+        }
+    }
+}
+
+async function fetchAppPlayUrlNative(vid, options = {}) {
     const requestedQuality = normalizeDownloadQuality(options.quality);
     const allowLowerQuality = options.allowLowerQuality === true && requestedQuality !== 'auto';
     vid = String(vid || '');
@@ -1041,4 +1101,5 @@ function clearSeriesSocialCache(seriesId) {
     if (sid) socialCache.delete(sid);
 }
 
-module.exports = { fetchAppPlayUrl, fetchSeriesEpisodeSocial, clearSeriesSocialCache, clearEntryCache, isHevcCodec, signedSearchRequest, signedMetadataRequest, signedAccountRequest, parseSearchInteger, requestJson, playbackRequest, shortplayRequest, SEARCH_API, SEARCH_UA };
+module.exports = {
+  signPassportRequest, DEVICE, pythonUrlEncode, fetchAppPlayUrl, fetchSeriesEpisodeSocial, clearSeriesSocialCache, clearEntryCache, isHevcCodec, signedSearchRequest, signedMetadataRequest, signedAccountRequest, parseSearchInteger, requestJson, playbackRequest, shortplayRequest, SEARCH_API, SEARCH_UA };

@@ -8,6 +8,7 @@
 const axios = require('axios');
 const crypto = require('node:crypto');
 const sign = require('./danmaku-sign');
+const { expandEmoji } = require('./danmaku');
 const { resolveDeviceIdentity } = require('./danmaku');
 
 const BASE_URL = 'https://api5-normal-sinfonlineb.fqnovel.com';
@@ -68,7 +69,7 @@ function mapComment(raw) {
   const baseInfo = common.user_info?.base_info || {};
   const stat = comment.stat && typeof comment.stat === 'object' ? comment.stat : {};
   const action = comment.user_action && typeof comment.user_action === 'object' ? comment.user_action : {};
-  const text = str(content.text);
+  const text = expandEmoji(str(content.text));
   if (!text) return null;
   return {
     comment_id: str(comment.comment_id),
@@ -313,7 +314,7 @@ function mapReply(raw) {
   const stat = raw?.stat && typeof raw.stat === 'object' ? raw.stat : {};
   const replyToUser = raw?.reply_to_user_info?.base_info || {};
   const replyId = str(raw?.reply_id);
-  const text = str(content.text);
+  const text = expandEmoji(str(content.text));
   if (!replyId || !text) return null;
   // 楼中楼：回复目标是另一条回复时，补「回复 @某人」前缀
   const toReplyId = str(raw?.reply_to_reply_id);

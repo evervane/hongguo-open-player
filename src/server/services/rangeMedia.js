@@ -6,7 +6,9 @@ const logger = require('./logger');
 
 async function prepareRangeMedia(variant, requestOptions, signal) {
   const headers = { 'Accept-Encoding': 'identity', ...(variant.userAgent ? { 'User-Agent': variant.userAgent } : {}) };
-  const options = { ...requestOptions(variant.url), maxRedirects: 0, headers, signal,
+  // 让 webMediaRequestOptions 的受控跳转策略生效：CDN 节点可能用 302 指向签名媒体地址，
+  // beforeRedirect 会逐个校验 Location；这里不要再覆盖成 maxRedirects:0（会导致 302 直接失败）。
+  const options = { ...requestOptions(variant.url), headers, signal,
     timeout: 15000, responseType: 'arraybuffer', maxContentLength: 4 * 1024 * 1024 };
   let total;
   let prefix;

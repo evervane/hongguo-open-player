@@ -301,7 +301,7 @@
       <!-- 沉浸式剧场/播放器视图 -->
       <div v-if="viewMode === 'theater'" class="theater-view">
         <!-- 播放器主体 (竖屏 9:16) -->
-        <div class="player-container" :class="{ 'is-fullscreen': isFullscreen, 'controls-hidden': isControlsHidden }" tabindex="-1" @pointermove="resetControlsTimer" @mousemove="resetControlsTimer" @click="resetControlsTimer">
+        <div class="player-container" :class="{ 'is-fullscreen': isFullscreen, 'controls-hidden': isControlsHidden }" tabindex="-1" @pointermove="resetControlsTimer" @mousemove="resetControlsTimer">
           <div class="player-header">
             <button class="back-btn" @click="closeTheater"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12.5 4.5 7 10l5.5 5.5"/><path d="M7.5 10H17"/></svg><span>退出播放</span></button>
             <div class="now-playing-info">
@@ -354,15 +354,19 @@
               @click="handleVideoClick"
             ></video>
 
+            <!-- 切集占位：用上一帧盖住 <video> 重建/拉首帧的黑屏空档，有画面后自动移除 -->
+            <img v-if="switchPoster" class="switch-poster" :src="switchPoster" alt="" aria-hidden="true" />
+
             <div v-if="danmakuEnabled" ref="danmakuLayer" class="danmaku-layer" :style="{ opacity: danmakuOpacity, height: (danmakuRows * 32) + 'px' }" aria-hidden="true"></div>
             <!-- 居中缓冲加载环 -->
-            <div v-if="isBuffering" class="player-buffering">
+            <!-- 短暂加载不显示遮罩，避免每集换源闪一下 -->
+            <div v-if="bufferingVisible" class="player-buffering">
               <div class="spinner"></div>
               <span>正在加载中...</span>
             </div>
 
             <!-- 播放/暂停中心大图标反馈 -->
-            <div v-if="!isPlaying && !isBuffering" class="play-overlay-btn" @click="togglePlay">
+            <div v-if="!isPlaying && !isBuffering && !isSwitchingEpisode" class="play-overlay-btn" @click="togglePlay">
               <span class="play-icon">▶</span>
             </div>
 
@@ -439,7 +443,7 @@
                     <div class="danmaku-panel-row"><span>滚动速度</span><div class="danmaku-row-options"><button v-for="option in [{ value: 'fast', label: '快' }, { value: 'medium', label: '中' }, { value: 'slow', label: '慢' }]" :key="option.value" :class="{ active: danmakuSpeed === option.value }" :aria-pressed="danmakuSpeed === option.value" @click="danmakuSpeed = option.value; savePreferences({ danmakuSpeed: option.value })">{{ option.label }}</button></div></div>
                     <label class="danmaku-panel-row"><span>不透明度</span><input type="range" min="0.1" max="1" step="0.1" v-model.number="danmakuOpacity" @change="savePreferences({ danmakuOpacity })" aria-label="弹幕不透明度"><span>{{ Math.round(danmakuOpacity * 100) }}%</span></label>
                     <div class="danmaku-panel-row"><span>高赞优先</span><button class="danmaku-switch" :class="{ active: danmakuLikesPriority }" @click="toggleLikesPriority" :aria-pressed="danmakuLikesPriority" title="同屏冲突或弹幕密集时优先保留高赞弹幕，舍弃低赞/0赞弹幕">{{ danmakuLikesPriority ? '已开启' : '已关闭' }}</button></div>
-                    <div v-if="danmakuEnabled && danmakuStatus" class="danmaku-status">{{ danmakuStatus }} <button v-if="danmakuStatus.includes('失败')" @click="loadDanmaku(true)">重试</button></div>
+                                        <div v-if="danmakuEnabled && danmakuStatus" class="danmaku-status">{{ danmakuStatus }} <button v-if="danmakuStatus.includes('失败')" @click="loadDanmaku(true)">重试</button></div>
                   </div>
                 </div>
                 <!-- 画面比例模式 -->
@@ -914,6 +918,19 @@
               <p class="qr-tip">打开 <strong>红果免费短剧 App</strong> → 我的 → 扫一扫。二维码约 60 秒有效，请尽快扫码确认。</p>
               <p v-if="qr.notice" class="qr-notice">{{ qr.notice }}</p>
               <p class="qr-security-tip">登录凭据仅保存在本机（{{ account.storage_encrypted ? '已加密' : '权限 600 的本地文件' }}），不会上传到任何第三方服务器。扫码登录走官网通道，接口非官方授权，可能随时失效。</p>
+              <details class="account-sms-box" open>
+                <summary>手机号 + 短信验证码登录（扫码不便时用）</summary>
+                <div class="account-sms-form">
+                  <input v-model="sms.mobile" type="tel" inputmode="tel" maxlength="20" placeholder="请输入手机号" class="account-sms-input" />
+                  <div class="account-sms-row">
+                    <input v-model="sms.code" inputmode="numeric" maxlength="8" placeholder="4–8 位验证码" class="account-sms-input" @keydown.enter="verifySmsLogin" />
+                    <button type="button" class="account-sms-send" :disabled="sms.busy || sms.countdown > 0" @click="sendSmsLoginCode">{{ sms.countdown > 0 ? sms.countdown + 's' : '获取验证码' }}</button>
+                  </div>
+                  <button type="button" class="account-sms-submit" :disabled="sms.busy" @click="verifySmsLogin">{{ sms.busy ? '处理中…' : '登录' }}</button>
+                  <p v-if="sms.notice" class="qr-notice">{{ sms.notice }}</p>
+                  <p class="qr-security-tip">短信登录走官方 passport 通道；手机号与验证码不会保存在本机。</p>
+                </div>
+              </details>
             </template>
             <template v-else>
               <div class="account-profile-card">

@@ -151,6 +151,8 @@ html.platform-mac .app-header {
   -ms-overflow-style: none;
   min-width: 0;
   flex: 1 1 auto;
+  /* 窗口变窄时导航优先保住，不被右侧搜索框挤掉；滚动条仍可横向滚动查看剩余项 */
+  scroll-behavior: smooth;
 }
 
 .nav-tabs::-webkit-scrollbar {
@@ -290,8 +292,10 @@ html.platform-mac .app-header {
   border: 1px solid var(--border-color);
   border-radius: 20px;
   padding: 3px 4px 3px 12px;
-  width: clamp(140px, 16vw, 220px);
-  min-width: 130px;
+  /* 可压缩：窗口变窄时先让搜索框变短，避免把左侧导航挤没 */
+  width: clamp(96px, 13vw, 220px);
+  min-width: 84px;
+  flex: 0 1 auto;
   -webkit-app-region: no-drag;
   transition: border-color 0.15s, box-shadow 0.15s, width 0.2s ease;
 }
@@ -300,6 +304,7 @@ html.platform-mac .app-header {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-glow);
   width: clamp(180px, 20vw, 260px);
+  min-width: 150px;
 }
 
 .search-icon {
@@ -738,6 +743,17 @@ html.platform-mac .app-header {
 
 .video-element.fit-cover {
   object-fit: cover;
+}
+
+/* 切集黑屏占位：覆盖在 video 之上、其它浮层之下，起播后由 JS 移除 */
+.switch-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  pointer-events: none;
 }
 
 .fit-btn {
@@ -2825,7 +2841,9 @@ html.platform-win .app-header { padding-right: 160px; }
 }
 @media (prefers-reduced-motion: reduce) { .skeleton-cover, .skeleton-line { animation: none; } }
 
-.danmaku-layer { container-type: inline-size; position: absolute; inset: 60px 0 auto; height: 96px; overflow: hidden; pointer-events: none; z-index: 2; }
+/* 弹幕层：独立合成层 + 隔离布局，弹幕移动不触发整页重排（解决弹幕密集时卡顿） */
+.danmaku-layer { container-type: inline-size; position: absolute; inset: 60px 0 auto; height: 96px; overflow: hidden; pointer-events: none; z-index: 2; transform: translateZ(0); will-change: transform; contain: layout style paint; }
+.danmaku-layer > div { transform: translateZ(0); }
 .danmaku-item { display: inline-block; white-space: nowrap; font-size: 20px; font-weight: 600; line-height: 30px; -webkit-text-stroke: 0.5px #000; paint-order: stroke fill; text-shadow: 0 1px 2px #000, 1px 1px 3px #000; }
 .danmaku-setting { display: flex; align-items: center; gap: 3px; font-size: 12px; white-space: nowrap; }
 .danmaku-setting input { width: 60px; }
@@ -3673,3 +3691,11 @@ html.platform-win .app-header { padding-right: 160px; }
 @media (max-width: 640px) {
   .recommend-card { width: 100%; aspect-ratio: auto; }
 }
+
+/* 发弹幕 */
+.danmaku-send-row { gap: 8px; }
+.danmaku-send-input { flex: 1; min-width: 0; height: 30px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-main); font-size: 12.5px; outline: none; }
+.danmaku-send-input:focus { border-color: var(--accent); }
+.danmaku-send-btn { height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font-size: 12.5px; cursor: pointer; }
+.danmaku-send-btn:disabled { opacity: .55; cursor: default; }
+.danmaku-send-notice { margin-top: 8px; font-size: 12px; color: var(--text-sub); }

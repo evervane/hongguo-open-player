@@ -28,7 +28,8 @@
 
   function createCommentNode(cmt) {
     var node = document.createElement('div');
-    node.style.cssText = 'position:absolute;';
+    // 性能：弹幕层独立合成，避免每条弹幕移动触发整页重排/重绘
+    node.style.cssText = 'position:absolute;will-change:transform;contain:layout style paint;';
     if (typeof cmt.render === 'function') {
       var $el = cmt.render();
       if ($el instanceof HTMLElement) {
@@ -333,7 +334,13 @@
         if (cmt.mode === 'top' || cmt.mode === 'bottom') {
           cmt.x = (this._.width - cmt.width) >> 1;
         }
-        render(this._.stage, cmt);
+        // 性能：同一帧内换行弹幕（top/bottom）位置不变，无需重复写样式。
+        // 横滚弹幕每帧都在动，必须每帧更新；用 !== 判断可省掉静止项的重绘。
+        if (cmt.mode === 'top' || cmt.mode === 'bottom') {
+          if (cmt._ry !== cmt.y) { cmt._ry = cmt.y; render(this._.stage, cmt); }
+        } else {
+          render(this._.stage, cmt);
+        }
       }
     };
   }

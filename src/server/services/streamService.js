@@ -10,6 +10,11 @@ const { normalizeDownloadQuality } = require('../native/download-quality');
 const { webMediaRequestOptions } = require('../native/web-media-guard');
 const logger = require('./logger');
 
+function isRedirectFailure(error) {
+  const status = Number(error?.status ?? error?.response?.status);
+  return Number.isInteger(status) && status >= 300 && status < 400;
+}
+
 class StreamService {
   constructor(options = {}) {
     const { requestOptions = webMediaRequestOptions, transcode = transcodeBytevc2, progressiveTranscode = streamBytevc2 } = options;
@@ -20,8 +25,10 @@ class StreamService {
     // 内存 LRU 缓存：vid -> { buffer, size, timestamp }
     this.cache = new Map();
     this.fragmentCache = new Map();
-    this.maxCacheBytes = 128 * 1024 * 1024;
-    this.maxCacheCount = 15; // 保持最近播放的 15 集，约 100MB 内存占用
+    // 整集解密缓存加大：用户要求"当前集与下一集一次备好，播放中不再中途加载"。
+    // 单集解密后约 3~13MB，512MB 可稳妥容纳当前集 + 下一集 + 若干历史集（LRU 自动淘汰）。
+    this.maxCacheBytes = 512 * 1024 * 1024;
+    this.maxCacheCount = 24;
     // 正在下载解密中的 Promise 映射，避免并发 Range 请求重复下载
     this.inFlight = new Map();
     this.prefetchTimers = new Map();
@@ -45,7 +52,8 @@ class StreamService {
       'Accept-Encoding': 'identity'
     };
 
-    const guarded = { ...this.requestOptions(url), maxRedirects: 0 };
+    // 让 webMediaRequestOptions 校验并跟随 CDN 302（跳转到签名地址），不再强制 maxRedirects:0。
+    const guarded = { ...this.requestOptions(url) };
     const fragments = new AbortController();
     const transferSignal = signal ? AbortSignal.any([signal, fragments.signal]) : fragments.signal;
     const tasks = [];
@@ -335,20 +343,22 @@ class StreamService {
   /**
    * 预加载下一集 (Prefetch)
    */
-  prefetch(vid, quality = 'auto', metadataOnly = false, minValidityMs = 0, nextVids = [], allowHevc = true) {
+  prefetch(vid, quality = 'auto', metadataOnly = false, minValidityMs = 0, nextVids = [], allowHevc = true, priority = false) {
     if (!vid || !/^\d{1,30}$/.test(String(vid))) return;
     const key = this.cacheKey(vid, quality, allowHevc);
     if (metadataOnly && this.plans.get(key)?.expires > Date.now() + minValidityMs) return;
     if (this.cache.has(key) || this.inFlight.has(key) || this.prefetchTimers.has(key)) return;
     // Range and HEAD probes must not create a timer for every browser request.
-    if (this.prefetchTimers.size >= 2) {
+    // 「当前集」优先档不设上限排队；「下一集」档最多排 2 个，按先后覆盖。
+    if (!priority && this.prefetchTimers.size >= 2) {
       const oldest = this.prefetchTimers.keys().next().value;
       clearTimeout(this.prefetchTimers.get(oldest));
       this.prefetchTimers.delete(oldest);
     }
     const timer = setTimeout(() => {
       this.prefetchTimers.delete(key);
-      if (this.activeStreams || (this.activeJob && !this.activeJob.background)) return;
+      // 当前集优先档：即使正在供流也要抢在「下一集」之前把它整集解密好
+      if (!priority && (this.activeStreams || (this.activeJob && !this.activeJob.background))) return;
       if (metadataOnly) {
         const controller = new AbortController();
         this.planPrefetch = controller;
@@ -360,11 +370,11 @@ class StreamService {
         return;
       }
       this.getDecryptedBuffer(vid, quality, { background: true, allowHevc }).then(() => {
-        logger.info('StreamService', `[Prefetch] 成功后台预解密下一集视频: vid=${vid}`);
+        logger.info('StreamService', `[Prefetch] 成功后台预解密整集视频: vid=${vid}`);
       }).catch(err => {
         logger.warn('StreamService', `[Prefetch] 预加载分集 ${vid} 失败: ${err.message}`);
       });
-    }, 4000);
+    }, priority ? 0 : 4000);
     timer.unref?.();
     this.prefetchTimers.set(key, timer);
   }
@@ -384,7 +394,7 @@ class StreamService {
   /**
    * 处理 HTTP Range 播放请求 (边下边解边播的核心接口)
    */
-  async getStreamingPlan(vid, quality, signal, minValidityMs = 0, nextVids = [], progressive = false, allowHevc = true) {
+  async getStreamingPlan(vid, quality, signal, minValidityMs = 0, nextVids = [], progressive = false, allowHevc = true, refreshedAfterRedirect = false) {
     const key = this.cacheKey(vid, quality, allowHevc);
     const cached = this.plans.get(key);
     if (cached && (cached.active || cached.expires > Date.now() + minValidityMs)) { this.plans.delete(key); this.plans.set(key, cached); return cached.plan; }
@@ -398,6 +408,7 @@ class StreamService {
       allowHevcTranscode: this.canTranscodeHevc(),
       signal,
       nextVids,
+      refresh: refreshedAfterRedirect,
     });
     if (this.needsTranscode(info.codec, allowHevc)) {
       const progressiveOk = progressive && Number.isFinite(info.duration) && info.duration > 0 && info.duration <= 86400;
@@ -417,7 +428,7 @@ class StreamService {
         const active = this.plans.get(key);
         if (active?.active) return active.plan;
         logger.info('StreamService', `流式分片计划构建完成: vid=${vid}, 大小=${plan.size} 字节, 耗时=${Date.now() - t0}ms`);
-        this.plans.set(key, { plan, expires: Date.now() + 90000 });
+        this.plans.set(key, { plan, expires: Date.now() + 180000 });
         while (this.plans.size > 8 || [...this.plans.values()].reduce((sum, item) => sum + item.plan.bytes, 0) > this.maxPlanBytes) {
           this.plans.delete(this.plans.keys().next().value);
         }
@@ -435,6 +446,13 @@ class StreamService {
     if (hasRangeUnsupported) {
       logger.warn('StreamService', `所有候选CDN节点均不支持Range，回退至内存缓冲模式: vid=${vid}`);
       return null;
+    }
+    // 缓存的取址结果可能指向"对 Range 请求回 302"的 CDN 节点：刷新一次上游取址换节点后重试（只重试一次）。
+    if (isRedirectFailure(lastError) && !refreshedAfterRedirect) {
+      logger.warn('StreamService', `CDN 302 跳转失败，刷新上游取址后重试一次: vid=${vid}`);
+      this.plans.delete(key);
+      appSource.clearEntryCache?.(vid);
+      return this.getStreamingPlan(vid, quality, signal, minValidityMs, nextVids, progressive, allowHevc, true);
     }
     throw lastError || new Error('视频源不可用');
   }
@@ -491,6 +509,52 @@ class StreamService {
     const quality = normalizeDownloadQuality(req.query?.quality || 'auto');
     const allowHevc = req.query?.hevc !== '0';
     const planKey = this.cacheKey(vid, quality, allowHevc);
+    // 「快速模式」：客户端带 whole=1 时，本集先完整下载+解密进内存缓存，
+    // 再一次性整段喂给 <video>。这样播放过程中不会再出现中途停顿/二次加载
+    // （分片边下边解在流量抖动时会导致 media 元素断供 rebuffer）。
+    if (req.query?.whole === '1' && req.method !== 'HEAD') {
+      try {
+        if (!this.cache.has(planKey)) logger.info('StreamService', `[Whole] 整集快速模式：先完整下载解密本集再返回: vid=${vid}`);
+        const buffer = await this.getDecryptedBuffer(vid, quality, { signal: controller.signal, allowHevc });
+        if (!res.destroyed) {
+          const total = buffer.length;
+          const range = req.headers.range;
+          const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range) : null;
+          let start = 0, end = total - 1;
+          if (m && (m[1] || m[2])) {
+            if (!m[1]) { const suffix = Number(m[2]); start = Math.max(0, total - suffix); }
+            else { start = Number(m[1]); end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1; }
+          }
+          if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= total) {
+            res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+            res.end();
+          } else {
+            res.writeHead(range ? 206 : 200, {
+              'Content-Type': 'video/mp4',
+              'Content-Length': end - start + 1,
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': 'private, no-store',
+              ...(range ? { 'Content-Range': `bytes ${start}-${end}/${total}` } : {}),
+            });
+            res.end(buffer.subarray(start, end + 1));
+            logger.info('StreamService', `[Whole] 整集返回完成: vid=${vid}, 区间=${start}-${end}/${total}, 耗时=${Date.now() - t0}ms`);
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted && !res.destroyed) {
+          logger.error('StreamService', `[Whole] 整集解密失败: vid=${vid}: ${error.message}`);
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json', 'X-Stream-Error-Code': error.code || 'STREAM_ERROR' });
+            res.end(JSON.stringify({ code: error.code || 'STREAM_ERROR', error: error.message || '视频源加载失败' }));
+          } else res.destroy(error);
+        }
+      } finally {
+        res.removeListener?.('close', disconnected);
+        this.streamControllers.delete(controller);
+        this.releaseStreamSlot();
+      }
+      return;
+    }
     if (isRefresh) {
       const refreshKey = `${planKey}:${refreshToken}`;
       if (!this.consumedRefreshes.has(refreshKey)) {
@@ -615,17 +679,18 @@ class StreamService {
         error.message === 'Playback disconnected';
 
       if (!isClientAbort) {
-        logger.error('StreamService', `流媒体播放异常 vid=${vid}: ${error.message}`, { code: error.code || 'STREAM_ERROR', status: error.status || 500, quality, allowHevc, mse: req.query?.mse || '' });
+        const redirectFailure = isRedirectFailure(error);
+        const message = redirectFailure ? '片源地址跳转异常，请稍后重试或切换分集' : (error.message || '视频源加载失败，请稍后重试');
+        const code = redirectFailure ? 'CDN_REDIRECT' : (error.code || 'STREAM_ERROR');
+        const status = (error.status >= 400 && error.status < 600) ? error.status : 500;
+        logger.error('StreamService', `流媒体播放异常 vid=${vid}: ${error.message}`, { code: error.code || 'STREAM_ERROR', status: error.status || 500, responseCode: code, quality, allowHevc, mse: req.query?.mse || '' });
         if (!res.destroyed) {
           if (!res.headersSent) {
-            res.writeHead(error.status >= 400 && error.status < 600 ? error.status : 500, {
+            res.writeHead(status, {
               'Content-Type': 'application/json',
-              'X-Stream-Error-Code': error.code || 'STREAM_ERROR',
+              'X-Stream-Error-Code': code,
             });
-            res.end(JSON.stringify({
-              code: error.code || 'STREAM_ERROR',
-              error: error.message || '视频源加载失败，请稍后重试',
-            }));
+            res.end(JSON.stringify({ code, error: message }));
           }
           else res.destroy(error);
         }

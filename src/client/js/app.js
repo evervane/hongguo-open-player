@@ -100,6 +100,59 @@ const app = createApp({
     const isFullscreen = ref(false);
     const isControlsHidden = ref(false);
     let controlsHideTimer = null;
+    // 切集/换源进行中：不吃中央 ▶ 大按钮、不上缓冲遮罩、不弹控制条（自动连播要无感衔接）
+    const isSwitchingEpisode = ref(false);
+    // 缓冲遮罩延迟显示：短暂加载不闪一块遮罩，真卡住超过 400ms 才出现
+    const bufferingVisible = ref(false);
+    let bufferingVisibleTimer = null;
+    // 切集黑屏遮挡：切换瞬间把上一帧截成图片盖在 <video> 上，盖住"元素重建 + 拉首帧"的空档，
+    // 真正有画面输出（currentTime 前进）后再移除，消除切集黑屏/闪黑。纯视觉层，不影响播放控制。
+    const switchPoster = ref('');
+    let switchStartAt = 0;
+    function captureCurrentFrame() {
+      try {
+        const v = videoEl.value;
+        if (!v || !v.videoWidth || !v.videoHeight) return '';
+        const w = Math.min(v.videoWidth, 480);
+        const h = Math.round((w * v.videoHeight) / v.videoWidth) || 1;
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(v, 0, 0, w, h);
+        return c.toDataURL('image/jpeg', 0.6);
+      } catch (_) { return ''; }
+    }
+    watch(isBuffering, (value) => {
+      clearTimeout(bufferingVisibleTimer);
+      if (!value) { bufferingVisible.value = false; return; }
+      bufferingVisibleTimer = setTimeout(() => {
+        if (isBuffering.value) bufferingVisible.value = true;
+      }, 400);
+    });
+    // 自动连播"保持隐藏"保护：切集前若控制条是隐藏的，就钉住它直到播放稳定或用户真的操作。
+    let continuityGuardUntil = 0;
+    let continuityGuardHide = false;
+    function armContinuityGuard() {
+      continuityGuardHide = isControlsHidden.value;
+      continuityGuardUntil = continuityGuardHide ? Date.now() + 8000 : 0;
+    }
+    function disarmContinuityGuard() {
+      continuityGuardUntil = 0;
+      continuityGuardHide = false;
+    }
+    function continuityGuardActive() {
+      return continuityGuardHide && Date.now() < continuityGuardUntil;
+    }
+    let suppressControlsUntil = 0;
+    function suppressControlsBriefly(ms = 1500) { suppressControlsUntil = Date.now() + ms; }
+    function controlsSuppressed() { return isSwitchingEpisode.value || Date.now() < suppressControlsUntil; }
+    function releaseControlsSuppression() { suppressControlsUntil = 0; }
+    function idleControlsHideActive() {
+      return (isFullscreen.value || viewMode.value === 'theater') && isPlaying.value && !isScrubbing.value;
+    }
+    // 状态级兜底：保护窗口内任何"显示控制条"的路径都被同步改回隐藏（不产生可见帧）
+    watch(isControlsHidden, (hidden) => {
+      if (!hidden && continuityGuardActive()) isControlsHidden.value = true;
+    }, { flush: 'sync' });
     const previewTime = ref(0);
     const previewPercent = ref(0);
     const showPreview = ref(false);
@@ -270,6 +323,48 @@ const app = createApp({
       return result;
     }
 
+    // 弹幕降载：按总量分档"均匀抽样" + 同半秒内重复文本合并，兼顾看得见弹幕与不卡顿。
+    //  - ≤400 条：原样播放（低弹幕剧集完全不受影响）
+    //  - 400~1200：保留 3/4
+    //  - 1200~3000：保留 1/2
+    //  - >3000：保留 1/3
+    // 抽样按时间顺序等间隔丢弃，不会出现整段空白；点赞高的在同秒重复里优先保留。
+    function thinDanmaku(items) {
+      const list = Array.isArray(items) ? items : [];
+      const total = list.length;
+      let keepEvery = 1;
+      if (total > 3000) keepEvery = 3;
+      else if (total > 1200) keepEvery = 2;
+      else if (total > 400) keepEvery = 4; // 每 4 条留 3 条
+      const kept = new Map(); // slot|text -> 已保留条目（用于同秒去重）
+      const out = [];
+      for (let i = 0; i < total; i++) {
+        if (keepEvery > 1 && i % keepEvery === keepEvery - 1) {
+          if (keepEvery !== 4) continue; // 1/2、1/3 档：直接按间隔丢弃
+          if (i % 4 === 3) continue;     // 3/4 档：每 4 条丢第 4 条
+        }
+        const item = list[i];
+        const slot = Math.floor((Number(item.time) || 0) * 2);
+        const key = slot + '|' + item.text;
+        const prev = kept.get(key);
+        if (prev) {
+          if ((Number(item.likes) || 0) > (Number(prev.likes) || 0)) {
+            prev.text = item.text;
+            prev.likes = item.likes;
+            prev.color = item.color;
+          }
+          continue;
+        }
+        const copy = { ...item };
+        kept.set(key, copy);
+        out.push(copy);
+      }
+      if (total > 400) {
+        reportClientLog('INFO', `弹幕降载: 原始 ${total} 条 -> 渲染 ${out.length} 条`);
+      }
+      return out;
+    }
+
     function startDanmakuAnimation() {
       if (!danmakuEnabled.value || !videoEl.value || !danmakuLayer.value || typeof Danmaku === 'undefined') return;
       if (danmakuEngine) {
@@ -285,7 +380,11 @@ const app = createApp({
         screenWidth: layer.offsetWidth || 800,
         likesPriority: danmakuLikesPriority.value
       });
-      const comments = prioritized.map(item => ({
+      // 弹幕密集时自动减量：弹幕库渲染是"每条弹幕一个节点、每帧写一次 transform"，
+      // 同屏数量过多会明显掉帧（用户反馈的"一卡一卡"）。这里按弹幕总数分档抽样，
+      // 并把同一秒内暴增的重复弹幕合并，从源头上降低每帧的样式写入量。
+      const compact = thinDanmaku(prioritized);
+      const comments = compact.map(item => ({
         time: item.time,
         likes: Number(item.likes) || 0,
         render() {
@@ -364,6 +463,40 @@ const app = createApp({
     const danmakuOpacity = ref(0.8);
     const danmakuItems = ref([]);
     const danmakuStatus = ref('');
+    // 发弹幕
+    const danmakuInput = ref('');
+    const danmakuSending = ref(false);
+    const danmakuSendNotice = ref('');
+    let danmakuSendNoticeTimer = null;
+
+    async function submitDanmaku() {
+      const text = String(danmakuInput.value || '').trim();
+      if (!text || danmakuSending.value) return;
+      const ep = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value);
+      const seriesId = activeSeries.value?.series_id;
+      if (!ep?.vid || !seriesId) { danmakuSendNotice.value = '当前分集无法发弹幕'; return; }
+      if (!account.value.logged_in) { danmakuSendNotice.value = '发弹幕需要先登录红果账号'; return; }
+      danmakuSending.value = true;
+      try {
+        const res = await fetch('/api/danmaku/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seriesId, vid: ep.vid, text, offset_ms: Math.round(Number(currentTime.value || 0) * 1000) }),
+        }).then(r => r.json());
+        danmakuSendNotice.value = res?.notice || (res?.success ? '弹幕已发送' : '发送失败');
+        if (res?.success) {
+          danmakuInput.value = '';
+          await loadDanmaku(true);
+        }
+      } catch (_) {
+        danmakuSendNotice.value = '发送失败，请检查网络';
+      } finally {
+        danmakuSending.value = false;
+        clearTimeout(danmakuSendNoticeTimer);
+        danmakuSendNoticeTimer = setTimeout(() => { danmakuSendNotice.value = ''; }, 5000);
+      }
+      keepPlayerFocus();
+    }
     let danmakuKey = '';
     let danmakuRequest = 0;
     async function loadDanmaku(force = false) {
@@ -584,9 +717,13 @@ const app = createApp({
       favorites: { loading: false, items: [], notice: '', loaded: false },
       reserves: { loading: false, items: [], notice: '', loaded: false },
     });
-    const qr = ref({ token: '', qrcode: '', expire_at: 0, countdown: 0, status: 'idle', notice: '', loading: false });
+    const qr = ref({ token: '', qrcode: '', expire_at: 0, deadline: 0, countdown: 0, status: 'idle', notice: '', loading: false });
+    let qrRefreshing = false;
     let qrPollTimer = null;
     let qrCountdownTimer = null;
+    // 手机号 + 短信验证码登录（与扫码并存）
+    const sms = ref({ mobile: '', code: '', busy: false, countdown: 0, notice: '', masked: '' });
+    let smsCountdownTimer = null;
     const relatedWorks = ref([]);
     const relatedWorksLoading = ref(false);
     const relatedWorksNotice = ref('');
@@ -862,20 +999,94 @@ const app = createApp({
     function startQrCountdown() {
       if (qrCountdownTimer) clearInterval(qrCountdownTimer);
       qrCountdownTimer = setInterval(() => {
-        if (!qr.value.expire_at) return;
-        qr.value.countdown = Math.max(0, Math.ceil((qr.value.expire_at - Date.now()) / 1000));
+        if (!qr.value.deadline) return;
+        const left = Math.max(0, Math.ceil((qr.value.deadline - Date.now()) / 1000));
+        qr.value.countdown = left;
+        // 归零且还没人扫码：立刻换一张，不要等下一次轮询。
+        if (left === 0 && qr.value.status !== 'scanned' && qr.value.status !== 'confirmed' && !qrRefreshing) {
+          refreshQrAuto();
+        }
       }, 1000);
     }
 
+    // ── 短信验证码登录 ──
+    function startSmsCountdown(seconds) {
+      clearInterval(smsCountdownTimer);
+      sms.value = { ...sms.value, countdown: Math.max(0, Number(seconds) || 60) };
+      smsCountdownTimer = setInterval(() => {
+        if (sms.value.countdown <= 0) { clearInterval(smsCountdownTimer); return; }
+        sms.value = { ...sms.value, countdown: sms.value.countdown - 1 };
+      }, 1000);
+    }
+
+    async function sendSmsLoginCode() {
+      if (sms.value.busy || sms.value.countdown > 0) return;
+      const mobile = String(sms.value.mobile || '').trim();
+      if (!mobile) { sms.value = { ...sms.value, notice: '请输入手机号' }; return; }
+      sms.value = { ...sms.value, busy: true, notice: '' };
+      try {
+        const res = await fetch('/api/account/login/sms/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mobile }),
+        }).then(r => r.json());
+        if (res.error) {
+          if (res.retry_after) startSmsCountdown(res.retry_after);
+          sms.value = { ...sms.value, busy: false, notice: res.error };
+          return;
+        }
+        sms.value = { ...sms.value, busy: false, masked: res.mobile || mobile, notice: `验证码已发送至 ${res.mobile || mobile}` };
+        startSmsCountdown(res.retryAfter || 60);
+      } catch (_) {
+        sms.value = { ...sms.value, busy: false, notice: '验证码发送失败，请检查网络' };
+      }
+    }
+
+    async function verifySmsLogin() {
+      if (sms.value.busy) return;
+      const code = String(sms.value.code || '').trim();
+      if (!code) { sms.value = { ...sms.value, notice: '请输入短信验证码' }; return; }
+      sms.value = { ...sms.value, busy: true, notice: '' };
+      try {
+        const res = await fetch('/api/account/login/sms/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        }).then(r => r.json());
+        if (res.error) {
+          if (res.retry_after) startSmsCountdown(res.retry_after);
+          sms.value = { ...sms.value, busy: false, notice: res.error };
+          return;
+        }
+        if (res.success) {
+          account.value = {
+            logged_in: Boolean(res.logged_in), user: res.user || null,
+            expired: Boolean(res.expired), notice: res.notice || '',
+            storage_encrypted: Boolean(res.storage_encrypted),
+          };
+          sms.value = { ...sms.value, busy: false, code: '', notice: '' };
+          stopQrPolling();
+          switchAccountTab('history');
+        } else {
+          sms.value = { ...sms.value, busy: false, notice: res.notice || '登录未成功，请重试' };
+        }
+      } catch (_) {
+        sms.value = { ...sms.value, busy: false, notice: '登录请求失败，请检查网络' };
+      }
+    }
     async function startQrLogin() {
       stopQrPolling();
       qr.value = { token: '', qrcode: '', expire_at: 0, countdown: 0, status: 'loading', notice: '', loading: true };
       try {
         const data = await fetch('/api/account/login/qrcode', { method: 'POST' }).then(r => r.json());
         if (data?.success && data.qrcode) {
+          const seconds = Number.isFinite(Number(data.expires_in))
+            ? Math.max(0, Number(data.expires_in))
+            : Math.max(0, Math.ceil((Number(data.expire_at) - Date.now()) / 1000));
           qr.value = {
             token: data.token, qrcode: data.qrcode, expire_at: data.expire_at,
-            countdown: Math.max(0, Math.ceil((data.expire_at - Date.now()) / 1000)),
+            deadline: Date.now() + seconds * 1000,
+            countdown: seconds,
             status: 'pending', notice: '', loading: false,
           };
           qrPollTimer = setInterval(pollQrLogin, 2000);
@@ -890,9 +1101,15 @@ const app = createApp({
 
     // 官网二维码有效期仅约 60 秒：到期自动换一张新码，避免用户扫到过期码。
     async function refreshQrAuto() {
-      stopQrPolling();
-      await startQrLogin();
-      if (qr.value.status === 'pending') qr.value.notice = '二维码已自动刷新，请尽快扫码';
+      if (qrRefreshing) return;
+      qrRefreshing = true;
+      try {
+        stopQrPolling();
+        await startQrLogin();
+        if (qr.value.status === 'pending') qr.value.notice = '二维码已自动刷新，请尽快扫码';
+      } finally {
+        qrRefreshing = false;
+      }
     }
 
     async function pollQrLogin() {
@@ -930,7 +1147,7 @@ const app = createApp({
       stopQrPolling();
       try { await fetch('/api/account/logout', { method: 'POST' }); } catch (_) {}
       account.value = { logged_in: false, user: null, expired: false, notice: '', storage_encrypted: account.value.storage_encrypted };
-      qr.value = { token: '', qrcode: '', expire_at: 0, countdown: 0, status: 'idle', notice: '', loading: false };
+      qr.value = { token: '', qrcode: '', expire_at: 0, deadline: 0, countdown: 0, status: 'idle', notice: '', loading: false };
       for (const key of Object.keys(accountRecords.value)) accountRecords.value[key] = { loading: false, items: [], notice: '', loaded: false };
       reservedIds.value = new Set();
       accountTab.value = 'login';
@@ -1193,6 +1410,13 @@ const app = createApp({
     }
 
     function setControlsHidden(hidden) {
+      // 连播/切集期间禁止把控制条显示出来（pause/play 事件时序会让它闪一下）。
+      if (!hidden && (controlsSuppressed() || continuityGuardActive())) {
+        if (typeof document !== 'undefined' && document.body?.classList) {
+          document.body.classList.toggle('hide-cursor', Boolean(isFullscreen.value));
+        }
+        return;
+      }
       isControlsHidden.value = hidden;
       if (typeof document !== 'undefined' && document.body?.classList) {
         document.body.classList.toggle('hide-cursor', Boolean(hidden && isFullscreen.value));
@@ -1200,7 +1424,9 @@ const app = createApp({
     }
 
     function handleWindowMouseMove() {
-      if (isFullscreen.value && isControlsHidden.value) {
+      releaseControlsSuppression();
+      disarmContinuityGuard();
+      if (isControlsHidden.value && (isFullscreen.value || viewMode.value === 'theater')) {
         resetControlsTimer();
       }
     }
@@ -1214,9 +1440,9 @@ const app = createApp({
         setControlsHidden(false);
       }
       clearTimeout(controlsHideTimer);
-      if (isFullscreen.value && isPlaying.value && !isScrubbing.value) {
+      if (idleControlsHideActive()) {
         controlsHideTimer = setTimeout(() => {
-          if (isFullscreen.value && isPlaying.value && !isScrubbing.value) {
+          if (idleControlsHideActive()) {
             setControlsHidden(true);
           }
         }, 2500);
@@ -1285,6 +1511,24 @@ const app = createApp({
     // 当前选集分组
     const currentGroup = ref({ start: 1, end: 30 });
     const streamRefreshTick = ref(0);
+    // 双集预载：请求服务端把指定的集整集下载+解密进内存（mode=whole），
+    // priority=true 表示"当前集/即将播放的一集"，服务端立即执行；
+    // false 表示"下一集"，服务端空闲时再拉。这样一集播完后台已经把下一集备好。
+    function prefetchEpisode(vid, { priority = false } = {}) {
+      if (!vid) return;
+      const params = [];
+      if (!hevcSupported.value) params.push('hevc=0');
+      if (priority) params.push('priority=1');
+      const query = params.length ? `?${params.join('&')}` : '';
+      fetch(`/api/prefetch/${encodeURIComponent(vid)}${query}`, { method: 'POST' }).catch(() => {});
+    }
+    // 一起预载「当前集」与「下一集」：当前集优先，下一集随后
+    function prefetchPair(index = activeEpisodeIndex.value) {
+      const current = activeEpisodes.value.find(ep => ep.vid_index === index);
+      const next = activeEpisodes.value.find(ep => ep.vid_index === index + 1);
+      if (current?.vid) prefetchEpisode(current.vid, { priority: true });
+      if (next?.vid) prefetchEpisode(next.vid, { priority: false });
+    }
     let bytevc2Session = null;
     let bytevc2Fallback = null;
     let bytevc2FallbackActive = false;
@@ -1337,6 +1581,8 @@ const app = createApp({
       if (nextEp1?.vid) params.push(`next_vid=${encodeURIComponent(nextEp1.vid)}`);
       if (nextList.length > 1) params.push(`next_vids=${encodeURIComponent(nextList.join(','))}`);
       if (streamRefreshTick.value > 0) params.push(`refresh=${streamRefreshTick.value}`);
+      // 快速模式：本集先整集下载+解密进内存再返回，播放过程中不会再中途停顿/二次加载
+      params.push('whole=1');
       return `/api/stream/${ep.vid}${params.length ? '?' + params.join('&') : ''}`;
     });
 
@@ -1957,6 +2203,7 @@ const app = createApp({
       reportCloudProgress(true);
       if (videoEl.value && typeof videoEl.value.pause === 'function') videoEl.value.pause();
       resetPlayback();
+      switchPoster.value = '';
       videoResolution.value = { width: 0, height: 0 };
       setControlsHidden(false);
       clearTimeout(controlsHideTimer);
@@ -1977,7 +2224,10 @@ const app = createApp({
     // options.episodeIndex / options.resumeSec：外部记录（如云端播放记录）指定的续播位置
     async function openTheater(drama, options = {}) {
       const request = ++theaterRequest;
+      resetAutoStreamRetry();
       videoErrorMessage.value = '';
+      switchPoster.value = '';
+      switchStartAt = Date.now();
       isBuffering.value = true;
       reportClientLog('INFO', `打开短剧剧场: 《${drama.series_title || ''}》(seriesId=${drama.series_id})`);
       try {
@@ -2032,6 +2282,8 @@ const app = createApp({
 
         await nextTick();
         keepPlayerFocus();
+        // 打开剧场后立刻双集预载：当前集整集解密 + 下一集排队
+        prefetchPair(activeEpisodeIndex.value);
         if (videoEl.value) {
           videoEl.value.play().catch(e => {
             console.log('自动播放需要用户交互唤醒:', e.message);
@@ -2052,8 +2304,27 @@ const app = createApp({
       nextTick(() => window.scrollTo?.(0, catalogScrollTop));
     }
 
-    function switchEpisode(ep) {
+    function beginEpisodeSwitch() {
+      isSwitchingEpisode.value = true;
+      clearTimeout(switchingSafetyTimer);
+      switchingSafetyTimer = setTimeout(() => { isSwitchingEpisode.value = false; }, 15000);
+    }
+    function endEpisodeSwitch() {
+      clearTimeout(switchingSafetyTimer);
+      switchingSafetyTimer = null;
+      isSwitchingEpisode.value = false;
+      suppressControlsBriefly(1500);
+    }
+    let switchingSafetyTimer = null;
+
+    function switchEpisode(ep, { auto = false } = {}) {
       if (activeEpisodeIndex.value === ep.vid_index) return;
+      // 切集前先用当前帧做占位（盖住接下来的黑屏空档），并记录切集起点用于首帧耗时埋点
+      switchPoster.value = captureCurrentFrame();
+      switchStartAt = Date.now();
+      resetAutoStreamRetry();
+      beginEpisodeSwitch();
+      if (auto) armContinuityGuard();
       saveProgressNow();
       resetPlayback();
       videoErrorMessage.value = '';
@@ -2063,6 +2334,8 @@ const app = createApp({
       loadDanmaku();
       loadSocialState(true);
       currentTime.value = 0;
+      // 切集后重新对齐双集预载：新的当前集优先，新的下一集排队
+      prefetchPair(ep.vid_index);
 
 
 
@@ -2089,14 +2362,14 @@ const app = createApp({
       }
     }
 
-    function playNextEpisode() {
+    function playNextEpisode(auto = false) {
       if (activeEpisodeIndex.value >= activeEpisodes.value.length) return;
       const next = activeEpisodes.value.find(e => e.vid_index === activeEpisodeIndex.value + 1);
       if (next) {
         // 同步分组
         const group = episodeGroups.value.find(g => next.vid_index >= g.start && next.vid_index <= g.end);
         if (group) currentGroup.value = group;
-        switchEpisode(next);
+        switchEpisode(next, { auto: auto === true });
       }
     }
 
@@ -2215,8 +2488,13 @@ const app = createApp({
       markWatched(activeEpisodeIndex.value);
       if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
       isBuffering.value = false;
+      endEpisodeSwitch();
       reportClientLog('INFO', `播放器起播: 《${activeSeries.value?.series_title || ''}》 第 ${activeEpisodeIndex.value} 集`);
-      resetControlsTimer();
+      if (switchStartAt) {
+        reportClientLog('INFO', `切集到首帧: ${Date.now() - switchStartAt}ms (第 ${activeEpisodeIndex.value} 集)`);
+        switchStartAt = 0;
+      }
+      if (!controlsSuppressed()) resetControlsTimer();
     }
 
     function checkVideoDimensionsFallback(video) {
@@ -2256,7 +2534,13 @@ const app = createApp({
       if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
       saveProgressNow();
       reportCloudProgress(true);
-      setControlsHidden(false);
+      if (controlsSuppressed()) return;
+      // 一集自然播完时的 pause 不要弹控制条（集末或已接近末尾都算）。
+      const video = videoEl.value;
+      const nearEnd = Boolean(video && (video.ended || (Number(video.duration) > 0 && Number(video.duration) - Number(video.currentTime) < 1.2)));
+      if (nearEnd) return;
+      // 暂停同样不主动弹控制条：保持当前状态（原本隐藏就继续隐藏），
+      // 用户移动鼠标或按键时才把 UI 唤回来。
       clearTimeout(controlsHideTimer);
     }
 
@@ -2293,7 +2577,17 @@ const app = createApp({
     function onTimeUpdate(event) {
       if (isScrubbing.value) return;
       if (event && event.target !== videoEl.value) return;
-      if (autoStreamRetryCount || cooldownRetryCount) { autoStreamRetryCount = 0; cooldownRetryCount = 0; } // 播放恢复正常，清零自动重试计数
+      // 安全兜底：只要视频确实在前进，就不应停留在“正在加载”遮罩上。
+      // （自动重试 / waiting 事件可能把 isBuffering 置真，却没再有 playing 事件来清除，
+      //   会造成画面在播、遮罩一直转圈假死。）
+      if (isBuffering.value && videoEl.value && !videoEl.value.paused && Number(videoEl.value.currentTime) > 0) {
+        isBuffering.value = false;
+      }
+      // 一有真实画面输出就撤掉切集占位图（currentTime>0 说明已画出帧，不会露黑）
+      if (switchPoster.value && videoEl.value && !videoEl.value.paused && Number(videoEl.value.currentTime) > 0) {
+        switchPoster.value = '';
+      }
+      if (autoStreamRetryCount || cooldownRetryCount || autoStreamRetryTimer) { resetAutoStreamRetry(); cooldownRetryCount = 0; } // 播放恢复正常，清零自动重试计数
       if (videoEl.value) {
         currentTime.value = videoEl.value.currentTime || 0;
         const rate = Number(videoEl.value.playbackRate) || 1;
@@ -2302,15 +2596,7 @@ const app = createApp({
           const next = activeEpisodes.value.find(ep => ep.vid_index === activeEpisodeIndex.value + 1);
           if (next?.vid) {
             lastNearEndPrefetch = Date.now();
-            const next2 = activeEpisodes.value.find(ep => ep.vid_index === activeEpisodeIndex.value + 2);
-            const next3 = activeEpisodes.value.find(ep => ep.vid_index === activeEpisodeIndex.value + 3);
-            const next4 = activeEpisodes.value.find(ep => ep.vid_index === activeEpisodeIndex.value + 4);
-            const followVids = [next2?.vid, next3?.vid, next4?.vid].filter(Boolean);
-            const queryParams = [];
-            if (followVids.length) queryParams.push(`next_vids=${encodeURIComponent(followVids.join(','))}`);
-            if (!hevcSupported.value) queryParams.push('hevc=0');
-            const query = queryParams.length ? `?${queryParams.join('&')}` : '';
-            fetch(`/api/prefetch/${encodeURIComponent(next.vid)}${query}`, { method: 'POST' }).catch(() => {});
+            prefetchEpisode(next.vid, { priority: false });
           }
         }
         // 计算缓冲进度
@@ -2324,7 +2610,9 @@ const app = createApp({
     function onEnded(event) {
       if (event && event.target !== videoEl.value) return;
       console.log('[Player] 本集播放完成，正在无感自动切入下一集...');
-      playNextEpisode();
+      // 集末 pause 可能早于 ended 到达，所以保护必须在切集之前立起来。
+      armContinuityGuard();
+      playNextEpisode(true);
     }
 
     async function onVideoError(e) {
@@ -2397,6 +2685,10 @@ const app = createApp({
                 videoErrorMessage.value = errData.error || '当前设备不支持 HEVC (H.265) 硬件解码，且本集暂无兼容片源';
               } else if (errData?.code === 'BYTEVC2_TRANSCODER_UNAVAILABLE' || errData?.code === 'BYTEVC2_TRANSCODE_FAILED') {
                 videoErrorMessage.value = errData.error || 'ByteVC2 视频转换失败，请重试';
+              } else if (errData?.code === 'CDN_REDIRECT') {
+                // CDN 302 自动刷新：重新取址（换节点）后重试本集，复用有界自动重试。
+                videoErrorMessage.value = '片源地址跳转异常；正在自动刷新重试…';
+                tryAutoStreamRetry();
               } else if (errData?.error) {
                 videoErrorMessage.value = `${errData.error}；请检查网络或重试切换分集`;
                 tryAutoStreamRetry(); // 转码失败等暂时性错误：自动重试
@@ -2405,18 +2697,28 @@ const app = createApp({
                 tryAutoStreamRetry();
               }
             } else if (probeRes.ok && activeEpisodeIndex.value === currentEpIndex) {
+              // 源探测成功但 media 元素仍报格式错误（如切集瞬间的 0-0 探测、分段错位）：
+              // 属暂时性失败，自动重试本集，避免弹出中央红钮让用户手动点。
               reportClientLog('ERROR', `播放器解码/渲染报错: code=${code}, message=${message}`);
+              tryAutoStreamRetry();
             }
           } catch (_) {
             if (activeEpisodeIndex.value === currentEpIndex && typeof navigator !== 'undefined' && navigator.onLine === false) {
               videoErrorMessage.value = '网络连接已断开，请检查网络设置后重试';
+            } else if (activeEpisodeIndex.value === currentEpIndex) {
+              // 源探测请求本身失败（瞬时网络抖动）：自动重试本集
+              tryAutoStreamRetry();
             }
           }
         }
       } else if (code === 2) {
-        videoErrorMessage.value = '视频流读取中断（网络或取流异常）；请点击“重试本集”或切换分集';
+        // 数据源读取中断（取流被 CDN 中断/超时）：属暂时性失败，自动重试本集，
+        // 用户无需再手动点“重试本集”。
+        videoErrorMessage.value = '视频流读取中断（网络或取流异常）；正在自动重试本集…';
+        tryAutoStreamRetry();
       } else {
-        videoErrorMessage.value = '视频加载失败，请检查网络后重试';
+        videoErrorMessage.value = '视频加载失败；正在自动重试…';
+        tryAutoStreamRetry();
       }
     }
 
@@ -2433,21 +2735,73 @@ const app = createApp({
       }
     }
 
-    // 暂时性播放失败（503 流槽位过载 / 上游转码抖动等）自动重试本集，最多 2 次；
-    // 播放恢复（时间更新走动）后计数清零。确定性失败（编码不支持等）不重试。
+    // 暂时性播放失败（503 流槽位过载 / 上游转码抖动 / 取流被中断 / 切集瞬时格式错误等）
+    // 自动重试本集，最多 3 次；播放恢复正常（时间前进）后计数清零。
+    // 确定性失败（编码不支持等）不进入这里，避免无意义的重试风暴。
     let autoStreamRetryCount = 0;
+    let autoStreamRetryTimer = null;
+    function resetAutoStreamRetry() {
+      autoStreamRetryCount = 0;
+      clearTimeout(autoStreamRetryTimer);
+      autoStreamRetryTimer = null;
+    }
     function tryAutoStreamRetry() {
-      if (autoStreamRetryCount >= 2) {
-        reportClientLog('WARN', `播放失败自动重试已达上限 (2/2)，停止自动重试: 第 ${activeEpisodeIndex.value} 集`);
+      if (autoStreamRetryTimer) return; // 已有一次重试在排队，避免错误事件叠加导致重复拉流
+      if (autoStreamRetryCount >= 3) {
+        isBuffering.value = false;
+        videoErrorMessage.value = '视频多次加载失败；请点击“重试本集”或切换分集（也可稍后再试）';
+        reportClientLog('WARN', `播放失败自动重试已达上限 (3/3)，停止自动重试: 第 ${activeEpisodeIndex.value} 集`);
         return;
       }
       autoStreamRetryCount++;
-      isBuffering.value = true;
-      reportClientLog('WARN', `播放失败自动重试本集 (${autoStreamRetryCount}/2): 第 ${activeEpisodeIndex.value} 集`);
-      showOSD(`播放失败，正在自动重试（${autoStreamRetryCount}/2）…`);
-      setTimeout(() => {
-        if (viewMode.value === 'theater') retryCurrentEpisode();
+      const epAtSchedule = activeEpisodeIndex.value;
+      videoErrorMessage.value = '';
+      reportClientLog('WARN', `播放失败自动重试本集 (${autoStreamRetryCount}/3): 第 ${activeEpisodeIndex.value} 集`);
+      showOSD(`播放中断，正在自动重试（${autoStreamRetryCount}/3）…`);
+      autoStreamRetryTimer = setTimeout(() => {
+        autoStreamRetryTimer = null;
+        // 只有仍停留在同一集才真正重试；若用户已经切集就什么都不做，
+        // 绝不能残留“正在加载”遮罩把新一集卡住。
+        if (viewMode.value === 'theater' && activeEpisodeIndex.value === epAtSchedule) {
+          isBuffering.value = true;
+          retryCurrentEpisode();
+        }
       }, 1500);
+    }
+
+    // 播放停滞看门狗（保守版）：只有在"确实在播放、进度曾前进过、随后又在同一个点
+    // 冻结 25 秒以上"时才判定卡死并自动重试。
+    // 关键：currentTime 只要有任何变化（前进、后退、拖进度、切集）就重置计时；
+    // 否则切到新一集（从 0 开始）/ 拖回前面时当前时间超不过旧"高水位"，会被误判成停滞。
+    let stallWatchdogTimer = null;
+    let stallLastAdvanceAt = Date.now();
+    let stallLastTime = -999;
+    let stallToken = '';
+    function startStallWatchdog() {
+      if (stallWatchdogTimer) return;
+      stallLastAdvanceAt = Date.now();
+      stallLastTime = -999;
+      stallToken = '';
+      stallWatchdogTimer = setInterval(() => {
+        if (viewMode.value !== 'theater') { stallLastAdvanceAt = Date.now(); stallLastTime = -999; stallToken = ''; return; }
+        const v = videoEl.value;
+        if (!v) { stallLastAdvanceAt = Date.now(); return; }
+        const token = `${activeEpisodeIndex.value}:${streamRefreshTick.value}`;
+        const t = Number(v.currentTime) || 0;
+        // 集数 / 刷新令牌变化（切集或重试重建了 video）→ 重置基准
+        if (token !== stallToken) { stallToken = token; stallLastTime = t; stallLastAdvanceAt = Date.now(); return; }
+        // 播放位置有任何变化（前进或后退/拖动）都算"在动"，重置停滞计时
+        if (Math.abs(t - stallLastTime) >= 0.1) { stallLastTime = t; stallLastAdvanceAt = Date.now(); return; }
+        // 暂停 / 结束 / 拖动进度 / 切集中，一律不计停滞
+        if (v.paused || v.ended || isScrubbing.value || isSwitchingEpisode.value) { stallLastAdvanceAt = Date.now(); return; }
+        const stalledMs = Date.now() - stallLastAdvanceAt;
+        // 必须真正在播放（isPlaying）且已经播过一点（>1s）才可能触发，避免"新集刚起播/慢加载"误报
+        if (stalledMs >= 25000 && isPlaying.value && t > 1 && !bytevc2Session) {
+          reportClientLog('WARN', `播放停滞 ${Math.round(stalledMs / 1000)}s 画面冻结（当前 ${t.toFixed(1)}s），自动重试第 ${activeEpisodeIndex.value} 集`);
+          stallLastAdvanceAt = Date.now();
+          tryAutoStreamRetry();
+        }
+      }, 2000);
     }
 
     // 服务端风控熔断（RATE_LIMIT_COOLDOWN，冷却 60 秒）：10 秒长退避重试，最多 8 次
@@ -2644,7 +2998,10 @@ const app = createApp({
       }
 
       if (viewMode.value === 'theater') {
-        resetControlsTimer();
+        // 注意：这里不要 resetControlsTimer()。快进/快退、静音、切集等快捷操作
+        // 只用屏幕中间的 OSD 小字反馈；把上下控制条顶出来会很打断观感。
+        releaseControlsSuppression();
+        disarmContinuityGuard();
         const isSpace = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.key?.toLowerCase() === 'k';
         if (isSpace) {
           e.preventDefault();
@@ -2747,6 +3104,8 @@ const app = createApp({
           saveProgressNow();
         }
       }, 4000);
+      // 播放停滞看门狗（取流卡死时自动重试，无需手动点击）
+      startStallWatchdog();
     });
 
     onUnmounted(() => {
@@ -2766,6 +3125,8 @@ const app = createApp({
         try { navigator.mediaSession.setActionHandler(name, null); } catch (_) {}
       }
       if (progressTimer) clearInterval(progressTimer);
+      if (stallWatchdogTimer) { clearInterval(stallWatchdogTimer); stallWatchdogTimer = null; }
+      clearTimeout(autoStreamRetryTimer);
       stopQrPolling();
       clearTimeout(pendingReserveTimer);
     });
@@ -2773,7 +3134,7 @@ const app = createApp({
     return {
       savePreferences, danmakuEnabled, showDanmakuSettings, danmakuRows, danmakuOpacity, danmakuSpeed, danmakuLikesPriority, toggleLikesPriority, prioritizeDanmakuItems, estimateDanmakuWidth, calculateRequiredGap, danmakuStatus, danmakuLayer, danmakuColor, toggleDanmaku, loadDanmaku,
       toastText, osdMessage, sidebarOpen, isScrubbing, previewTime, previewPercent, showPreview,
-      isFullscreen, isControlsHidden, resetControlsTimer, clearControlsTimer, setControlsHidden, handleWindowMouseMove,
+      isFullscreen, isControlsHidden, isSwitchingEpisode, bufferingVisible, switchPoster, resetControlsTimer, clearControlsTimer, setControlsHidden, handleWindowMouseMove,
       previewSeek, seekFromSlider, startScrubbing, finishScrubbing,
       viewMode,
       currentTab,
@@ -2895,7 +3256,8 @@ const app = createApp({
       reserveSubTab, reserveSubTabs, visibleRecordItems, switchReserveSubTab,
       cloudRecordKind, isCloudTab,
       openAccountModal, closeAccountModal, onAccountModalKeydown, switchAccountTab,
-      startQrLogin, logoutAccount, loadAccountRecords, playFromCloudRecord,
+      startQrLogin, logoutAccount,
+      sms, sendSmsLoginCode, verifySmsLogin, loadAccountRecords, playFromCloudRecord,
       relatedWorks, relatedWorksLoading, relatedWorksNotice, loadRelatedWorks,
       reservedIds, pendingReserveId, reservingId, askReserve,
       socialState, socialBusy, showComments, comments,
